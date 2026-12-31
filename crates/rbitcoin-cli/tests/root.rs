@@ -1782,6 +1782,34 @@ fn netinfo_details_skip_an_empty_peer_list() {
     );
 }
 
+/// `--only-net=ipv4` leaves cjdns unreachable but keeps an inbound cjdns
+/// peer: it gets a column, so the columns add up to the total. An
+/// unreachable network without peers (i2p) gets none.
+#[test]
+fn netinfo_shows_an_unreachable_network_that_has_peers() {
+    let peers = serde_json::json!([
+        {"network": "cjdns", "inbound": true, "connection_type": "inbound"},
+        {"network": "not_publicly_routable", "inbound": true, "connection_type": "inbound"},
+        {"network": "ipv4", "inbound": false, "connection_type": "outbound-full-relay"}
+    ]);
+    let mut network: serde_json::Value = serde_json::from_str(NETINFO_NETWORK).unwrap();
+    network["networks"] = serde_json::json!([
+        {"name": "ipv4", "reachable": true},
+        {"name": "i2p", "reachable": false},
+        {"name": "cjdns", "reachable": false}
+    ]);
+    let out = netinfo_report(&peers, &network, Network::Regtest, &[], NETINFO_NOW).unwrap();
+    assert!(
+        out.contains(concat!(
+            "         ipv4     npr   cjdns   total   block\n",
+            "in          0       1       1       2\n",
+            "out         1       0       0       1       0\n",
+            "total       1       1       1       3\n",
+        )),
+        "{out}"
+    );
+}
+
 /// A missing or mistyped reply key is a client error that names the key.
 #[test]
 fn netinfo_names_a_reply_field_it_cannot_read() {

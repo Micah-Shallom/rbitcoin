@@ -1329,7 +1329,7 @@ fn format_addrinfo(rows: &Value) -> Result<String, String> {
 }
 
 /// Core's `-netinfo` network names, in its column order. The short name
-/// heads a column; `npr` and `int` get one only when a peer uses them.
+/// heads a column; an unreachable network gets one only when it has peers.
 const NETINFO_NETWORKS: [(&str, &str); 7] = [
     ("not_publicly_routable", "npr"),
     ("ipv4", "ipv4"),
@@ -1339,7 +1339,6 @@ const NETINFO_NETWORKS: [(&str, &str); 7] = [
     ("cjdns", "cjdns"),
     ("internal", "int"),
 ];
-const NETINFO_UNREACHABLE: [usize; 2] = [0, 6];
 const NETINFO_MAX_LEVEL: u8 = 4;
 /// Core's `-netinfo help` text (bitcoin-cli.cpp at fbe6287), naming this
 /// client, its stricter argument count, and the node's missing
@@ -1350,21 +1349,21 @@ Returns a network peer connections dashboard with information from the remote se
 This human-readable interface will change regularly and is not intended to be a stable API.
 Under the hood, -netinfo fetches the data by calling getpeerinfo and getnetworkinfo.
 An optional argument from 0 to 4 can be passed for different peers listings; values above 4 up to 255 are parsed as 4.
-If that argument is passed, an optional additional "outonly" argument may be passed to obtain the listing with outbound peers only.
+If a level greater than 0 is passed, an optional additional "outonly" argument may be passed to obtain the listing with outbound peers only.
 Pass "help" or "h" to see this detailed help documentation.
 More than two arguments is an error.
 Suggestion: use -netinfo with the Linux watch(1) command for a live dashboard; see example below.
 
 Arguments:
 1. level (integer 0-4, optional)  Specify the info level of the peers dashboard (default 0):
-                                  0 - Peer counts for each reachable network as well as for block relay peers
+                                  0 - Peer counts for each network that is reachable or has peers, for block relay peers
                                       and manual peers, and the list of local addresses and ports
                                   1 - Like 0 but preceded by a peers listing (without address and version columns)
                                   2 - Like 1 but with an address column
                                   3 - Like 1 but with a version column
                                   4 - Like 1 but with both address and version columns
 2. outonly ("outonly" or "o", optional) Return the peers listing with outbound peers only, i.e. to save screen space
-                                        when a node has many inbound peers. Only valid if a level is passed.
+                                        when a node has many inbound peers. Only valid for a level greater than 0.
 
 help ("help" or "h", optional) Print this help documentation instead of the dashboard.
 
@@ -1415,14 +1414,14 @@ Result:
   address  IP address and port of the peer
   version  Peer version and subversion concatenated, e.g. "70016/Satoshi:21.0.0/"
 
-* The peer counts table displays the number of peers for each reachable network as well as
+* The peer counts table displays the number of peers for each network that is reachable or has peers, as well as
   the number of block relay peers and manual peers.
 
 * The local addresses table lists each local address broadcast by the node, the port, and the score.
 
 Examples:
 
-Peer counts table of reachable networks and list of local addresses
+Peer counts table and list of local addresses
 > rbitcoin-cli -netinfo
 
 The same, preceded by a peers listing without address and version columns
@@ -1882,8 +1881,8 @@ impl PeerCounts {
         Ok(c)
     }
 
-    /// One column per reachable network, then `npr` / `int` when a peer
-    /// uses them, then the totals. Outbound adds block-relay and manual.
+    /// One column per reachable network, then any other network that has
+    /// peers, then the totals. Outbound adds block-relay and manual.
     fn write_table(&self, out: &mut String, networks: &[Value]) -> Result<(), String> {
         out.push_str("     ");
         let mut columns = Vec::new();
@@ -1897,9 +1896,9 @@ impl PeerCounts {
                 columns.push(id);
             }
         }
-        for id in NETINFO_UNREACHABLE {
-            if self.by_net[2][id] > 0 {
-                out.push_str(&format!("{:>8}", NETINFO_NETWORKS[id].1));
+        for (id, (_, short)) in NETINFO_NETWORKS.iter().enumerate() {
+            if self.by_net[2][id] > 0 && !columns.contains(&id) {
+                out.push_str(&format!("{short:>8}"));
                 columns.push(id);
             }
         }
