@@ -1506,14 +1506,8 @@ fn netinfo_against(
 ) -> (Result<String, String>, Vec<String>) {
     use std::os::unix::net::UnixListener;
     let dir = TmpDir::new();
-    let mut args = vec![
-        "rbitcoin-cli",
-        "--netinfo",
-        "--network",
-        "regtest",
-        "--datadir",
-        dir.str(),
-    ];
+    // No --network: the header names the chain the node reports.
+    let mut args = vec!["rbitcoin-cli", "--netinfo", "--datadir", dir.str()];
     args.extend_from_slice(extra);
     let cfg = call_cfg(&args);
     let (calls, h) =
@@ -1535,6 +1529,7 @@ fn netinfo_against(
 fn netinfo_level_0_counts_peers_per_network() {
     let (out, methods) = netinfo_against(
         &[
+            ("getblockchaininfo", NETINFO_CHAIN),
             ("getpeerinfo", NETINFO_PEERS),
             ("getnetworkinfo", NETINFO_NETWORK),
         ],
@@ -1554,7 +1549,10 @@ fn netinfo_level_0_counts_peers_per_network() {
             "Local addresses: n/a\n",
         )
     );
-    assert_eq!(methods, vec!["getnetworkinfo", "getpeerinfo"]);
+    assert_eq!(
+        methods,
+        vec!["getblockchaininfo", "getnetworkinfo", "getpeerinfo"]
+    );
 }
 
 #[cfg(unix)]
@@ -1570,7 +1568,11 @@ fn netinfo_level_0_lists_local_addresses() {
         ]
     }"#;
     let (out, _) = netinfo_against(
-        &[("getpeerinfo", "[]"), ("getnetworkinfo", NETWORK)],
+        &[
+            ("getblockchaininfo", NETINFO_CHAIN),
+            ("getpeerinfo", "[]"),
+            ("getnetworkinfo", NETWORK),
+        ],
         &["0"],
     );
     assert_eq!(
@@ -1596,6 +1598,7 @@ fn netinfo_level_0_lists_local_addresses() {
 fn netinfo_names_a_peer_without_a_network() {
     let (out, _) = netinfo_against(
         &[
+            ("getblockchaininfo", NETINFO_CHAIN),
             (
                 "getpeerinfo",
                 r#"[{"id":0,"inbound":true,"connection_type":"inbound"}]"#,
@@ -1670,12 +1673,15 @@ fn netinfo_arguments_follow_core() {
     }
 }
 
+#[cfg(unix)]
+const NETINFO_CHAIN: &str = r#"{"chain":"regtest"}"#;
+
 const NETINFO_NOW: i64 = 1_700_000_000;
 
 fn netinfo_report(
     peers: &serde_json::Value,
     network: &serde_json::Value,
-    chain: Network,
+    chain: &str,
     args: &[&str],
     now: i64,
 ) -> Result<String, String> {
@@ -1686,7 +1692,7 @@ fn netinfo_detail(args: &[&str]) -> Result<String, String> {
     netinfo_report(
         &serde_json::from_str(NETINFO_PEERS).unwrap(),
         &serde_json::from_str(NETINFO_NETWORK).unwrap(),
-        Network::Regtest,
+        "regtest",
         args,
         NETINFO_NOW,
     )
@@ -1768,7 +1774,7 @@ fn netinfo_details_skip_an_empty_peer_list() {
     let out = netinfo_report(
         &serde_json::json!([]),
         &serde_json::from_str(NETINFO_NETWORK).unwrap(),
-        Network::Mainnet,
+        "main",
         &["1"],
         NETINFO_NOW,
     )
@@ -1798,7 +1804,7 @@ fn netinfo_shows_an_unreachable_network_that_has_peers() {
         {"name": "i2p", "reachable": false},
         {"name": "cjdns", "reachable": false}
     ]);
-    let out = netinfo_report(&peers, &network, Network::Regtest, &[], NETINFO_NOW).unwrap();
+    let out = netinfo_report(&peers, &network, "regtest", &[], NETINFO_NOW).unwrap();
     assert!(
         out.contains(concat!(
             "         ipv4     npr   cjdns   total   block\n",
@@ -1810,6 +1816,64 @@ fn netinfo_shows_an_unreachable_network_that_has_peers() {
     );
 }
 
+/// A week-old peer fills its columns: neighbouring cells keep a space, and
+/// the labels and units still end where their column does.
+#[test]
+fn netinfo_wide_cells_stay_apart() {
+    let ago = |secs: i64| NETINFO_NOW - secs;
+    let peers = serde_json::json!([{
+        "id": 1234, "network": "ipv4", "inbound": false, "connection_type": "manual",
+        "addr": "1.2.3.4:8333", "subver": "/a/", "version": 70016,
+        "servicesnames": ["NETWORK"], "minping": 0.5, "pingtime": 999.999,
+        "conntime": ago(10_080 * 60), "lastsend": ago(20_001), "lastrecv": ago(20_002),
+        "last_transaction": ago(10_081 * 60), "last_block": ago(10_082 * 60),
+        "bip152_hb_to": true, "bip152_hb_from": true, "mapped_as": 4_200_000_000_u32,
+        "addr_processed": 1_234_567, "addr_rate_limited": 123_456
+    }]);
+    let network = serde_json::from_str(NETINFO_NETWORK).unwrap();
+    let out = netinfo_report(&peers, &network, "regtest", &["1"], NETINFO_NOW).unwrap();
+    let table: Vec<&str> = out.lines().skip(2).take(3).collect();
+    let row: Vec<&str> = table[1].split_whitespace().collect();
+    assert_eq!(
+        row,
+        [
+            "out",
+            "manual",
+            "ipv4",
+            "n",
+            "1",
+            "500",
+            "999999",
+            "20001",
+            "20002",
+            "10081",
+            "10082",
+            ".*",
+            "1234567",
+            "123456",
+            "10080",
+            "4200000000",
+            "1234"
+        ],
+        "{out}"
+    );
+    let end = |line: &str, cell: &str| line.rfind(cell).map(|at| at + cell.len());
+    for (label, cell) in [
+        ("send", "20001"),
+        ("recv", "20002"),
+        ("txn", "10081"),
+        ("blk", "10082"),
+        ("addrp", "1234567"),
+        ("addrl", " 123456"),
+        ("age", "10080"),
+        ("asmap", "4200000000"),
+        ("id", " 1234"),
+    ] {
+        assert_eq!(end(table[0], label), end(table[1], cell), "{label}: {out}");
+    }
+    assert_eq!(end(table[2], "min"), end(table[1], "10080"), "{out}");
+}
+
 /// A missing or mistyped reply key is a client error that names the key.
 #[test]
 fn netinfo_names_a_reply_field_it_cannot_read() {
@@ -1817,10 +1881,10 @@ fn netinfo_names_a_reply_field_it_cannot_read() {
         "id": 0, "network": "ipv4", "inbound": true, "connection_type": "inbound"
     }]);
     let network: serde_json::Value = serde_json::from_str(NETINFO_NETWORK).unwrap();
-    let err = netinfo_report(&peers, &network, Network::Regtest, &["1"], NETINFO_NOW);
+    let err = netinfo_report(&peers, &network, "regtest", &["1"], NETINFO_NOW);
     assert_eq!(err.unwrap_err(), "netinfo: missing addr");
     assert!(
-        netinfo_report(&peers, &network, Network::Regtest, &[], NETINFO_NOW).is_ok(),
+        netinfo_report(&peers, &network, "regtest", &[], NETINFO_NOW).is_ok(),
         "level 0 reads only the keys it counts"
     );
 
@@ -1833,13 +1897,7 @@ fn netinfo_names_a_reply_field_it_cannot_read() {
         (bad_version, "netinfo: protocolversion not an integer"),
         (bad_port, "netinfo: port not an integer"),
     ] {
-        let got = netinfo_report(
-            &serde_json::json!([]),
-            &net,
-            Network::Regtest,
-            &[],
-            NETINFO_NOW,
-        );
+        let got = netinfo_report(&serde_json::json!([]), &net, "regtest", &[], NETINFO_NOW);
         assert_eq!(got.unwrap_err(), err);
     }
 }
@@ -1856,7 +1914,7 @@ fn netinfo_details_survive_hostile_peer_fields() {
         "bip152_hb_to": false, "bip152_hb_from": false
     }]);
     let network = serde_json::from_str(NETINFO_NETWORK).unwrap();
-    let out = netinfo_report(&peers, &network, Network::Regtest, &["3"], NETINFO_NOW).unwrap();
+    let out = netinfo_report(&peers, &network, "regtest", &["3"], NETINFO_NOW).unwrap();
     assert!(!out.contains('\u{1b}'), "{out:?}");
     assert!(out.contains(r"70016/evil\u{1b}[2J\n:1/"), "{out:?}");
 }

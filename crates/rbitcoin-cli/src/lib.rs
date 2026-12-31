@@ -1347,7 +1347,7 @@ const NETINFO_HELP: &str = r#"-netinfo (level [outonly]) | help
 
 Returns a network peer connections dashboard with information from the remote server.
 This human-readable interface will change regularly and is not intended to be a stable API.
-Under the hood, -netinfo fetches the data by calling getpeerinfo and getnetworkinfo.
+Under the hood, -netinfo fetches the data by calling getpeerinfo, getnetworkinfo and getblockchaininfo.
 An optional argument from 0 to 4 can be passed for different peers listings; values above 4 up to 255 are parsed as 4.
 If a level greater than 0 is passed, an optional additional "outonly" argument may be passed to obtain the listing with outbound peers only.
 Pass "help" or "h" to see this detailed help documentation.
@@ -1508,27 +1508,26 @@ fn netinfo(cfg: &CliConfig, args: &[&str]) -> Result<String, String> {
         _ => {}
     }
     let opts = netinfo_opts(args)?;
-    let peers = rpc_call(connect(cfg)?, cfg, "getpeerinfo", &Value::Array(Vec::new()))?;
-    let network = rpc_call(
-        connect(cfg)?,
-        cfg,
-        "getnetworkinfo",
-        &Value::Array(Vec::new()),
-    )?;
+    let call = |method| rpc_call(connect(cfg)?, cfg, method, &Value::Array(Vec::new()));
+    let peers = call("getpeerinfo")?;
+    let network = call("getnetworkinfo")?;
+    let blockchain = call("getblockchaininfo")?;
+    let chain = NETINFO.str(&blockchain, "chain")?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    format_netinfo(&peers, &network, cfg.network, opts, now)
+    format_netinfo(&peers, &network, chain, opts, now)
 }
 
-/// Core's `-netinfo` dashboard. `now` is Unix seconds, for the age and
-/// last-seen columns. No server version floor: the node reports Core
+/// Core's `-netinfo` dashboard. `chain` is the node's own answer, since
+/// `--network` does not pick the node. `now` is Unix seconds, for the age
+/// and last-seen columns. No server version floor: the node reports Core
 /// 0.19's client version by default.
 #[doc(hidden)]
 pub fn format_netinfo(
     peers: &Value,
     network: &Value,
-    chain: Network,
+    chain: &str,
     opts: NetinfoOpts,
     now: i64,
 ) -> Result<String, String> {
@@ -1536,8 +1535,9 @@ pub fn format_netinfo(
     let counts = PeerCounts::of(peers)?;
     let local_services = service_names(NETINFO.array(network, "localservicesnames")?)?;
     let chain_suffix = match chain {
-        Network::Mainnet => String::new(),
-        other => format!(" {}", other.as_str()),
+        "main" => String::new(),
+        "test" => " testnet".to_string(),
+        other => format!(" {other}"),
     };
     let services_suffix = match opts.level {
         0 => String::new(),
@@ -1641,6 +1641,34 @@ impl<'a> NetinfoPeer<'a> {
         })
     }
 
+    /// The row's cells, in [`NETINFO_COLUMNS`] order.
+    fn cells(&self, now: i64) -> [String; NETINFO_COLUMNS.len()] {
+        let txn = match (self.last_transaction, self.tx_relay) {
+            (0, false) => "*".to_string(),
+            (t, _) => since_cell(now, t, 60),
+        };
+        let hb_to = if self.hb_to { '.' } else { ' ' };
+        let hb_from = if self.hb_from { '*' } else { ' ' };
+        [
+            self.conn_type.to_string(),
+            self.network.to_string(),
+            self.services.clone(),
+            self.transport.to_string(),
+            ping_cell(self.min_ping),
+            ping_cell(self.ping),
+            since_cell(now, self.last_send, 1),
+            since_cell(now, self.last_recv, 1),
+            txn,
+            since_cell(now, self.last_block, 60),
+            format!("{hb_to}{hb_from}"),
+            self.addr_processed_cell(),
+            nonzero_cell(self.addr_rate_limited),
+            self.age.clone(),
+            nonzero_cell(self.mapped_as),
+            self.id.to_string(),
+        ]
+    }
+
     fn addr_processed_cell(&self) -> String {
         match (self.addr_processed, self.addr_relay) {
             (0, Some(false)) => ".".to_string(),
@@ -1660,6 +1688,13 @@ fn ping_cell(seconds: f64) -> String {
         "-".to_string()
     } else {
         format!("{ms:.0}")
+    }
+}
+
+fn nonzero_cell(n: i64) -> String {
+    match n {
+        0 => String::new(),
+        n => n.to_string(),
     }
 }
 
@@ -1686,8 +1721,33 @@ fn terminal_safe(text: &str) -> String {
         .collect()
 }
 
+/// Label, unit and least width of each right-aligned `-netinfo` column.
+/// The widths are Core's, counting the space before the cell.
+const NETINFO_COLUMNS: [(&str, &str, usize); 16] = [
+    ("type", "", 7),
+    ("net", "", 6),
+    ("serv", "", 7),
+    ("v", "", 3),
+    ("mping", "ms", 7),
+    ("ping", "ms", 7),
+    ("send", "sec", 5),
+    ("recv", "sec", 5),
+    ("txn", "min", 5),
+    ("blk", "min", 5),
+    ("hb", "", 4),
+    ("addrp", "", 6),
+    ("addrl", "", 6),
+    ("age", "min", 5),
+    (NETINFO_ASMAP, "", 7),
+    ("id", "", 3),
+];
+
+/// The one column that is left out when no listed peer has a value for it.
+const NETINFO_ASMAP: &str = "asmap";
+
 /// The peer table above the counts: inbound first, then lowest minimum
-/// ping. Columns widen to the longest cell, as Core's do.
+/// ping. Every column widens to its longest cell plus a space, and the
+/// labels and units move with it.
 fn write_peer_list(
     out: &mut String,
     peers: &[Value],
@@ -1712,90 +1772,49 @@ fn write_peer_list(
             .cmp(&b.outbound)
             .then(a.min_ping.total_cmp(&b.min_ping))
     });
-    let widest = |floor: usize, cell: fn(&NetinfoPeer<'_>) -> usize| {
-        rows.iter().map(cell).fold(floor, usize::max)
+    let cells: Vec<_> = rows.iter().map(|p| p.cells(now)).collect();
+    let has_asmap = rows.iter().any(|p| p.mapped_as != 0);
+    let columns: Vec<(usize, usize)> = NETINFO_COLUMNS
+        .iter()
+        .enumerate()
+        .filter(|(_, (label, ..))| has_asmap || *label != NETINFO_ASMAP)
+        .map(|(i, (.., floor))| {
+            let longest = cells.iter().map(|row| row[i].len()).max().unwrap_or(0);
+            (i, (longest + 1).max(*floor))
+        })
+        .collect();
+    let line = |direction: &str, cell: &dyn Fn(usize) -> String| {
+        columns
+            .iter()
+            .fold(format!("{direction:>3}"), |line, &(i, width)| {
+                line + &format!("{:>width$}", cell(i))
+            })
     };
-    let w_addr = widest(0, |p| p.addr.len() + 1);
-    let w_addrp = widest(5, |p| p.addr_processed.to_string().len());
-    let w_addrl = widest(6, |p| p.addr_rate_limited.to_string().len());
-    let w_age = widest(5, |p| p.age.len());
-    let w_id = widest(2, |p| p.id.to_string().len());
-    let w_serv = widest(6, |p| p.services.len());
-    let asmap = rows.iter().any(|p| p.mapped_as != 0);
-    let (w_address, address_head) = if opts.shows_address() {
-        (w_addr, "address")
-    } else {
-        (0, "")
-    };
+    let shown = |on: bool, text: &str| if on { text.to_string() } else { String::new() };
+    let address = |text: &str| shown(opts.shows_address(), text);
+    let version = |text: &str| shown(opts.shows_version(), text);
+    let w_address = rows
+        .iter()
+        .map(|p| address(p.addr).len() + usize::from(opts.shows_address()))
+        .max()
+        .unwrap_or(0);
 
     out.push_str(&format!(
-        "<->   type   net {:>w_serv$}  v  mping   ping send recv  txn  blk  hb \
-         {:>w_addrp$}{:>w_addrl$}{:>w_age$} ",
-        "serv", "addrp", "addrl", "age"
+        "{} {:<w_address$}{}\n",
+        line("<->", &|i| NETINFO_COLUMNS[i].0.to_string()),
+        address("address"),
+        version("version"),
     ));
-    if asmap {
-        out.push_str(" asmap ");
-    }
-    out.push_str(&format!(
-        "{:>w_id$} {:<w_address$}{}\n",
-        "id",
-        address_head,
-        if opts.shows_version() { "version" } else { "" }
-    ));
-    for p in &rows {
-        let txn = match (p.last_transaction, p.tx_relay) {
-            (0, false) => "*".to_string(),
-            (t, _) => since_cell(now, t, 60),
-        };
-        let hb = format!(
-            "{}{}",
-            if p.hb_to { '.' } else { ' ' },
-            if p.hb_from { '*' } else { ' ' }
-        );
-        let addrl = match p.addr_rate_limited {
-            0 => String::new(),
-            n => n.to_string(),
-        };
-        let mapped_as = match p.mapped_as {
-            0 => String::new(),
-            n => n.to_string(),
-        };
-        let w_asmap = if asmap { 7 } else { 0 };
-        let address = if opts.shows_address() { p.addr } else { "" };
-        let version = if opts.shows_version() && p.version != "0" {
-            p.version.as_str()
-        } else {
-            ""
-        };
+    for (p, row) in rows.iter().zip(&cells) {
         out.push_str(&format!(
-            "{:>3} {:>6} {:>5} {:>w_serv$} {:>2}{:>7}{:>7}{:>5}{:>5}{:>5}{:>5}  {:>2} \
-             {:>w_addrp$}{:>w_addrl$}{:>w_age$}{:>w_asmap$} {:>w_id$} {:<w_address$}{}\n",
-            if p.outbound { "out" } else { "in" },
-            p.conn_type,
-            p.network,
-            p.services,
-            p.transport,
-            ping_cell(p.min_ping),
-            ping_cell(p.ping),
-            since_cell(now, p.last_send, 1),
-            since_cell(now, p.last_recv, 1),
-            txn,
-            since_cell(now, p.last_block, 60),
-            hb,
-            p.addr_processed_cell(),
-            addrl,
-            p.age,
-            mapped_as,
-            p.id,
-            address,
-            version,
+            "{} {:<w_address$}{}\n",
+            line(if p.outbound { "out" } else { "in" }, &|i| row[i].clone()),
+            address(p.addr),
+            version(if p.version == "0" { "" } else { &p.version }),
         ));
     }
-    out.push_str(&format!(
-        "                {:>w_serv$}         ms     ms  sec  sec  min  min                \
-         {:>w_age$}\n\n",
-        "", "min"
-    ));
+    let units = line("", &|i| NETINFO_COLUMNS[i].1.to_string());
+    out.push_str(&format!("{}\n\n", units.trim_end()));
     Ok(())
 }
 

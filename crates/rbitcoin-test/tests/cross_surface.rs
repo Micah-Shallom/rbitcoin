@@ -1777,13 +1777,7 @@ async fn listing_diff_finds_each_removal_reason_on_esplora() {
 async fn pin_cli_dashboards(sock: std::path::PathBuf) {
     let (netinfo, addrinfo) = tokio::task::spawn_blocking(move || {
         let run = |extra: &[&str]| {
-            let mut argv = vec![
-                "rbitcoin-cli",
-                "--network",
-                "regtest",
-                "--rpc-socket",
-                sock.to_str().unwrap(),
-            ];
+            let mut argv = vec!["rbitcoin-cli", "--rpc-socket", sock.to_str().unwrap()];
             argv.extend_from_slice(extra);
             let argv: Vec<std::ffi::OsString> = argv.into_iter().map(Into::into).collect();
             match rbitcoin_cli::parse_args(&argv) {
